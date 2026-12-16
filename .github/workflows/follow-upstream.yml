@@ -1,0 +1,142 @@
+# Brings the code of actualbudget/actual's latest release into this copy, then puts that release's
+# own image on Docmunk's stage and rolls it, at https://actual.products.stage.docmunk.com. Docmunk
+# reads this repository, so the code it reads and the screens its bots see move together. A person
+# starts it: Actions, Follow upstream, Run workflow (.github/README.md).
+#
+# It follows releases, not master: a release is what Actual's users run, and it has an image of
+# its own on Docker Hub, so nothing is built here.
+#
+# The sync takes upstream's files as they are, all but .github: this repository's workflow and
+# README stay its own. A push from this workflow's token may not change a workflow file, and
+# upstream's own workflows would otherwise run here. A change made here outside .github is
+# replaced at the next run.
+name: Follow upstream
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: follow-upstream
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+
+env:
+  UPSTREAM: actualbudget/actual
+  UPSTREAM_IMAGE: docker.io/actualbudget/actual-server
+  AWS_REGION: us-west-2
+  AWS_ROLE: arn:aws:iam::209186715845:role/docmunk-stage-actual-deploy
+  REGISTRY: 209186715845.dkr.ecr.us-west-2.amazonaws.com
+  REPOSITORY: docmunk/actual
+  CLUSTER: docmunk-stage
+  SERVICE: actual
+
+jobs:
+  follow:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      # The commit stays on the runner until the release's image is in the registry, so a run that
+      # fails before then leaves this repository where it was.
+      - name: Take the latest release's code
+        id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          if ! [[ "$release" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "The latest release's tag is not a version: $release" >&2
+            exit 1
+          fi
+          git fetch --depth 1 "https://github.com/$UPSTREAM.git" "refs/tags/$release"
+          git read-tree --reset -u FETCH_HEAD
+          git rm -r -q --cached --ignore-unmatch .github
+          git checkout HEAD -- .github
+          git clean -fdq .github
+          if git diff --cached --quiet HEAD; then
+            echo "Upstream has no newer release: already at $release."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            # The release the last run took: each run names its release in its message. One that
+            # cannot be read is left out.
+            last=$(gh api "repos/$GITHUB_REPOSITORY/commits?per_page=100" --jq '[.[].commit.message
+              | select(test("github.com/actualbudget/actual/releases/tag/v[0-9.]+"))
+              | capture("github.com/actualbudget/actual/releases/tag/(?<tag>v[0-9.]+)").tag][0] // empty' \
+              2>/dev/null || true)
+            title="Follow $UPSTREAM to $release"
+            body="https://github.com/$UPSTREAM/releases/tag/$release"
+            if [ -n "$last" ] && [ "$last" != "$release" ]; then
+              body="$body"$'\n\n'"Every change since $last:"$'\n'"https://github.com/$UPSTREAM/compare/$last...$release"
+            fi
+            git -c user.name='github-actions[bot]' \
+                -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+                commit -q -m "$title" -m "$body"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "version=${release#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # A run that stopped after its copy finds the image here and goes on from the push.
+      - name: Look for this release's image
+        id: image
+        run: |
+          if aws ecr describe-images --repository-name "$REPOSITORY" \
+              --image-ids imageTag=${{ steps.sync.outputs.version }} >/dev/null 2>&1; then
+            echo "copied=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "copied=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Upstream publishes the release's image for arm64, which is what Docmunk's stage runs. It
+      # goes up under its version alone: the tag the service runs moves only once the code is
+      # pushed.
+      - name: Copy the release's image
+        if: steps.image.outputs.copied == 'false'
+        run: |
+          aws ecr get-login-password | skopeo login --username AWS --password-stdin "$REGISTRY"
+          skopeo copy --override-os linux --override-arch arm64 \
+            "docker://$UPSTREAM_IMAGE:${{ steps.sync.outputs.version }}" \
+            "docker://$REGISTRY/$REPOSITORY:${{ steps.sync.outputs.version }}"
+
+      - name: Push the code
+        if: steps.sync.outputs.changed == 'true'
+        run: git push origin HEAD:master
+
+      # The service runs the tag "current". It moves after the push, so a new task never starts on
+      # a release whose code is not in this repository.
+      - name: Point the service's tag at this release's image
+        run: |
+          image=$(aws ecr batch-get-image --repository-name "$REPOSITORY" \
+            --image-ids imageTag=${{ steps.sync.outputs.version }} --output json)
+          digest=$(jq -r '.images[0].imageId.imageDigest' <<<"$image")
+          running=$(aws ecr describe-images --repository-name "$REPOSITORY" \
+            --image-ids imageTag=current --query 'imageDetails[0].imageDigest' --output text \
+            2>/dev/null || true)
+          if [ "$digest" = "$running" ]; then
+            echo "The tag is on this image already."
+          else
+            aws ecr put-image --repository-name "$REPOSITORY" --image-tag current \
+              --image-manifest "$(jq -r '.images[0].imageManifest' <<<"$image")" \
+              --image-manifest-media-type "$(jq -r '.images[0].imageManifestMediaType' <<<"$image")" \
+              --query 'image.imageId.imageDigest' --output text
+          fi
+
+      - name: Roll the app on stage
+        run: |
+          aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" --force-new-deployment \
+            --query 'service.deployments[0].id' --output text
+          aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
+          echo "Stage runs Actual ${{ steps.sync.outputs.version }}." >> "$GITHUB_STEP_SUMMARY"
