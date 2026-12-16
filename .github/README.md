@@ -14,7 +14,7 @@ The copy does not follow Actual by itself. To bring in Actual's latest release:
 
 1. Open the **Actions** tab of this repository.
 2. Choose **Follow upstream** in the list on the left.
-3. Press **Run workflow**, leave the branch as `master`,
+3. Press **Run workflow**, and leave the branch as `master`.
 4. Press the green **Run workflow**.
 
 The run takes a few minutes. It:
@@ -65,5 +65,5 @@ Open the failed run on the Actions tab to see which step stopped.
 
 Running it again is always safe: it goes on from where the last run stopped.
 
-This repository is public, and so are its runs' logs. Keep account ids, role names, and secret
-names out of this folder.
+This repository is public, and so are its runs' logs. Keep account ids and role names out of
+this folder.
