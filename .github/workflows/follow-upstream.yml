@@ -23,12 +23,12 @@ permissions:
   contents: write
   id-token: write
 
+# This repository is public, and so are its runs' logs. The role's ARN is the secret
+# AWS_DEPLOY_ROLE_ARN, and the account's id is masked wherever a step prints it.
 env:
   UPSTREAM: actualbudget/actual
   UPSTREAM_IMAGE: docker.io/actualbudget/actual-server
   AWS_REGION: us-west-2
-  AWS_ROLE: arn:aws:iam::209186715845:role/docmunk-stage-actual-deploy
-  REGISTRY: 209186715845.dkr.ecr.us-west-2.amazonaws.com
   REPOSITORY: docmunk/actual
   CLUSTER: docmunk-stage
   SERVICE: actual
@@ -55,6 +55,17 @@ jobs:
             echo "The latest release's tag is not a version: $release" >&2
             exit 1
           fi
+          # The release the last run took: each run names its release in its message. One that
+          # cannot be read is left out.
+          last=$(gh api "repos/$GITHUB_REPOSITORY/commits?per_page=100" --jq '[.[].commit.message
+            | select(test("github.com/actualbudget/actual/releases/tag/v[0-9.]+"))
+            | capture("github.com/actualbudget/actual/releases/tag/(?<tag>v[0-9.]+)").tag][0] // empty' \
+            2>/dev/null || true)
+          # Forward only: an older release would run on files a newer one has written.
+          if [ -n "$last" ] && [ "$(printf '%s\n' "$last" "$release" | sort -V | tail -n 1)" != "$release" ]; then
+            echo "::error::Upstream's latest release, $release, is older than $last, which this copy holds. Nothing changed."
+            exit 1
+          fi
           git fetch --depth 1 "https://github.com/$UPSTREAM.git" "refs/tags/$release"
           git read-tree --reset -u FETCH_HEAD
           git rm -r -q --cached --ignore-unmatch .github
@@ -64,12 +75,6 @@ jobs:
             echo "Upstream has no newer release: already at $release."
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
-            # The release the last run took: each run names its release in its message. One that
-            # cannot be read is left out.
-            last=$(gh api "repos/$GITHUB_REPOSITORY/commits?per_page=100" --jq '[.[].commit.message
-              | select(test("github.com/actualbudget/actual/releases/tag/v[0-9.]+"))
-              | capture("github.com/actualbudget/actual/releases/tag/(?<tag>v[0-9.]+)").tag][0] // empty' \
-              2>/dev/null || true)
             title="Follow $UPSTREAM to $release"
             body="https://github.com/$UPSTREAM/releases/tag/$release"
             if [ -n "$last" ] && [ "$last" != "$release" ]; then
@@ -86,8 +91,15 @@ jobs:
       - name: Sign in to AWS
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ env.AWS_ROLE }}
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
+          mask-aws-account-id: true
+
+      - name: Find the registry
+        run: |
+          account=$(aws sts get-caller-identity --query Account --output text)
+          echo "::add-mask::$account"
+          echo "REGISTRY=$account.dkr.ecr.$AWS_REGION.amazonaws.com" >> "$GITHUB_ENV"
 
       # A run that stopped after its copy finds the image here and goes on from the push.
       - name: Look for this release's image
@@ -118,6 +130,7 @@ jobs:
       # The service runs the tag "current". It moves after the push, so a new task never starts on
       # a release whose code is not in this repository.
       - name: Point the service's tag at this release's image
+        id: tag
         run: |
           image=$(aws ecr batch-get-image --repository-name "$REPOSITORY" \
             --image-ids imageTag=${{ steps.sync.outputs.version }} --output json)
@@ -132,11 +145,51 @@ jobs:
               --image-manifest "$(jq -r '.images[0].imageManifest' <<<"$image")" \
               --image-manifest-media-type "$(jq -r '.images[0].imageManifestMediaType' <<<"$image")" \
               --query 'image.imageId.imageDigest' --output text
+            case "$running" in sha256:*) echo "before=$running" >> "$GITHUB_OUTPUT" ;; esac
           fi
 
       - name: Roll the app on stage
+        id: roll
         run: |
           aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" --force-new-deployment \
             --query 'service.deployments[0].id' --output text
           aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
+
+      # The service's own way back starts the same tag again, which is this release. So the tag
+      # goes back to the image it was on, and the service rolls once more. The code stays pushed:
+      # run again once upstream has a release that comes up.
+      - name: Go back to the release before
+        if: failure() && steps.roll.conclusion == 'failure' && steps.tag.outputs.before != ''
+        run: |
+          image=$(aws ecr batch-get-image --repository-name "$REPOSITORY" \
+            --image-ids imageDigest=${{ steps.tag.outputs.before }} --output json)
+          aws ecr put-image --repository-name "$REPOSITORY" --image-tag current \
+            --image-manifest "$(jq -r '.images[0].imageManifest' <<<"$image")" \
+            --image-manifest-media-type "$(jq -r '.images[0].imageManifestMediaType' <<<"$image")" \
+            --query 'image.imageId.imageDigest' --output text
+          aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" --force-new-deployment \
+            --query 'service.deployments[0].id' --output text
+          {
+            echo "Actual ${{ steps.sync.outputs.version }} did not come up on stage, so stage's tag is back on the release before."
+            echo "This repository's code shows ${{ steps.sync.outputs.release }} all the same. If the app stays down, see .github/README.md."
+          } >> "$GITHUB_STEP_SUMMARY"
+          aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
+
+      # The seed runs beside the server each time its task starts: it signs in with stage's
+      # password and makes sure the server has its budget. It is not the task's main container,
+      # so only its exit code says how it went.
+      - name: Check the seed
+        run: |
+          task=$(aws ecs list-tasks --cluster "$CLUSTER" --service-name "$SERVICE" \
+            --query 'taskArns[0]' --output text)
+          for _ in $(seq 1 45); do
+            read -r status code < <(aws ecs describe-tasks --cluster "$CLUSTER" --tasks "$task" \
+              --query 'tasks[0].containers[?name==`seed`] | [0].[lastStatus, exitCode]' --output text)
+            [ "$status" = "STOPPED" ] && break
+            sleep 10
+          done
+          if [ "$status" != "STOPPED" ] || [ "$code" != "0" ]; then
+            echo "::error::The app is up, but its seed ended with ${code:-no exit code} (${status:-no status}). Its log is in the stream actual-seed of stage's test products log group."
+            exit 1
+          fi
           echo "Stage runs Actual ${{ steps.sync.outputs.version }}." >> "$GITHUB_STEP_SUMMARY"
